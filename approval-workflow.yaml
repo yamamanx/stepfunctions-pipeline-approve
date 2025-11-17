@@ -1,0 +1,332 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Step Functions approval workflow with web-based approval and DynamoDB logging'
+
+Parameters:
+  ApproverEmail:
+    Type: String
+    Description: Email address for approval notifications
+    Default: approver@example.com
+
+Resources:
+  # DynamoDB Table for approval logs
+  ApprovalLogTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "ApprovalLogs-${AWS::StackName}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: executionId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: executionId
+          KeyType: HASH
+
+  # SNS Topic for approval notifications
+  ApprovalTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "ApprovalTopic-${AWS::StackName}"
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref ApproverEmail
+
+  # Lambda function for handling approval/rejection
+  ApprovalHandlerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "ApprovalHandler-${AWS::StackName}"
+      Runtime: python3.9
+      Handler: index.lambda_handler
+      Role: !GetAtt ApprovalHandlerRole.Arn
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref ApprovalLogTable
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import base64
+          import os
+          from datetime import datetime
+          
+          stepfunctions = boto3.client('stepfunctions')
+          dynamodb = boto3.resource('dynamodb')
+          table = dynamodb.Table(os.environ['TABLE_NAME'])
+          
+          def lambda_handler(event, context):
+              try:
+                  # Parse query parameters
+                  params = event.get('queryStringParameters', {})
+                  token = params.get('token')
+                  action = params.get('action')
+                  execution_id = params.get('executionId')
+                  
+                  if not token or not action or not execution_id:
+                      return {
+                          'statusCode': 400,
+                          'headers': {'Content-Type': 'text/html'},
+                          'body': '<h1>Invalid Request</h1><p>Missing required parameters.</p>'
+                      }
+                  
+                  # Decode token
+                  decoded_token = base64.b64decode(token).decode('utf-8')
+                  
+                  # Record in DynamoDB
+                  table.put_item(
+                      Item={
+                          'executionId': execution_id,
+                          'action': action,
+                          'timestamp': datetime.utcnow().isoformat(),
+                          'taskToken': decoded_token
+                      }
+                  )
+                  
+                  # Send response to Step Functions
+                  if action == 'approve':
+                      stepfunctions.send_task_success(
+                          taskToken=decoded_token,
+                          output=json.dumps({'status': 'approved', 'approver': 'web-interface'})
+                      )
+                      message = '<h1>✅ Approved</h1><p>The deployment has been approved successfully.</p>'
+                  else:
+                      stepfunctions.send_task_failure(
+                          taskToken=decoded_token,
+                          error='ApprovalRejected',
+                          cause='Deployment rejected by approver'
+                      )
+                      message = '<h1>❌ Rejected</h1><p>The deployment has been rejected.</p>'
+                  
+                  return {
+                      'statusCode': 200,
+                      'headers': {'Content-Type': 'text/html'},
+                      'body': f'''
+                      <html>
+                      <head><title>Approval Result</title></head>
+                      <body style="font-family: Arial, sans-serif; text-align: center; margin-top: 50px;">
+                          {message}
+                          <p><a href="#" onclick="window.close()">Close Window</a></p>
+                      </body>
+                      </html>
+                      '''
+                  }
+              except Exception as e:
+                  print(f"Error: {str(e)}")
+                  return {
+                      'statusCode': 500,
+                      'headers': {'Content-Type': 'text/html'},
+                      'body': f'<h1>Error</h1><p>{str(e)}</p>'
+                  }
+
+  # IAM Role for Lambda function
+  ApprovalHandlerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ApprovalHandlerPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - states:SendTaskSuccess
+                  - states:SendTaskFailure
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                Resource: !GetAtt ApprovalLogTable.Arn
+
+  # API Gateway for approval endpoints
+  ApprovalApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub "ApprovalAPI-${AWS::StackName}"
+      Description: API for handling approval/rejection requests
+
+  ApprovalResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApprovalApi
+      ParentId: !GetAtt ApprovalApi.RootResourceId
+      PathPart: approval
+
+  ApprovalMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApprovalApi
+      ResourceId: !Ref ApprovalResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ApprovalHandlerFunction.Arn}/invocations"
+
+  ApprovalDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: ApprovalMethod
+    Properties:
+      RestApiId: !Ref ApprovalApi
+      StageName: prod
+
+  LambdaApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApprovalHandlerFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApprovalApi}/*/GET/approval"
+
+  # IAM Role for Step Functions
+  StepFunctionsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StepFunctionsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref ApprovalTopic
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                Resource: !GetAtt ApprovalLogTable.Arn
+
+  # Step Functions State Machine
+  ApprovalStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub "PipelineApprovalWorkflow-${AWS::StackName}"
+      RoleArn: !GetAtt StepFunctionsRole.Arn
+      DefinitionString: !Sub |
+        {
+          "Comment": "Pipeline approval workflow with web-based approval",
+          "StartAt": "SendApprovalRequest",
+          "States": {
+            "SendApprovalRequest": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::sns:publish.waitForTaskToken",
+              "Parameters": {
+                "TopicArn": "${ApprovalTopic}",
+                "Subject": "🔔 Pipeline Approval Required",
+                "Message.$": "States.Format('Pipeline Approval Required\n\nExecution ID: {}\n\nPlease click one of the following links to approve or reject:\n\n✅ APPROVE: https://${ApprovalApi}.execute-api.${AWS::Region}.amazonaws.com/prod/approval?token={}&action=approve&executionId={}\n\n❌ REJECT: https://${ApprovalApi}.execute-api.${AWS::Region}.amazonaws.com/prod/approval?token={}&action=reject&executionId={}\n\nThis request will timeout in 1 hour.', $$.Execution.Name, States.Base64Encode($$.Task.Token), $$.Execution.Name, States.Base64Encode($$.Task.Token), $$.Execution.Name)"
+              },
+              "TimeoutSeconds": 3600,
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.Timeout"],
+                  "Next": "LogTimeout"
+                },
+                {
+                  "ErrorEquals": ["ApprovalRejected"],
+                  "Next": "LogRejection"
+                }
+              ],
+              "Next": "LogApproval"
+            },
+            "LogApproval": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::dynamodb:putItem",
+              "Parameters": {
+                "TableName": "${ApprovalLogTable}",
+                "Item": {
+                  "executionId": {"S.$": "$$.Execution.Name"},
+                  "status": {"S": "APPROVED"},
+                  "timestamp": {"S.$": "$$.State.EnteredTime"},
+                  "result": {"S.$": "$.status"}
+                }
+              },
+              "Next": "ApprovalSuccess"
+            },
+            "LogRejection": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::dynamodb:putItem",
+              "Parameters": {
+                "TableName": "${ApprovalLogTable}",
+                "Item": {
+                  "executionId": {"S.$": "$$.Execution.Name"},
+                  "status": {"S": "REJECTED"},
+                  "timestamp": {"S.$": "$$.State.EnteredTime"},
+                  "error": {"S.$": "$.Error"},
+                  "cause": {"S.$": "$.Cause"}
+                }
+              },
+              "Next": "ApprovalRejected"
+            },
+            "LogTimeout": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::dynamodb:putItem",
+              "Parameters": {
+                "TableName": "${ApprovalLogTable}",
+                "Item": {
+                  "executionId": {"S.$": "$$.Execution.Name"},
+                  "status": {"S": "TIMEOUT"},
+                  "timestamp": {"S.$": "$$.State.EnteredTime"}
+                }
+              },
+              "Next": "ApprovalTimeout"
+            },
+            "ApprovalSuccess": {
+              "Type": "Pass",
+              "Result": {
+                "status": "approved",
+                "message": "Deployment approved"
+              },
+              "End": true
+            },
+            "ApprovalRejected": {
+              "Type": "Fail",
+              "Cause": "Deployment rejected by approver",
+              "Error": "ApprovalRejected"
+            },
+            "ApprovalTimeout": {
+              "Type": "Fail",
+              "Cause": "Approval timeout",
+              "Error": "ApprovalTimeout"
+            }
+          }
+        }
+
+Outputs:
+  StateMachineArn:
+    Description: ARN of the Step Functions state machine
+    Value: !Ref ApprovalStateMachine
+    Export:
+      Name: !Sub "${AWS::StackName}-StateMachineArn"
+  
+  ApprovalApiUrl:
+    Description: Base URL for the approval API
+    Value: !Sub "https://${ApprovalApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+    Export:
+      Name: !Sub "${AWS::StackName}-ApprovalApiUrl"
+  
+  ApprovalTopicArn:
+    Description: ARN of the SNS topic for approvals
+    Value: !Ref ApprovalTopic
+    Export:
+      Name: !Sub "${AWS::StackName}-ApprovalTopicArn"
+
+  DynamoDBTableName:
+    Description: Name of the DynamoDB table for approval logs
+    Value: !Ref ApprovalLogTable
+    Export:
+      Name: !Sub "${AWS::StackName}-ApprovalLogTable"

@@ -1,0 +1,19 @@
+# AWS CloudFormation
+*.zip
+source.zip
+test-source.txt
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.temp
